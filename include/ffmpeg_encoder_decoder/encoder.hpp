@@ -40,6 +40,7 @@ extern "C" {
 
 namespace ffmpeg_encoder_decoder
 {
+class VaapiRgbConverter;
 /**
  * \brief Encodes ROS image messages via libav (ffmpeg).
  * 
@@ -115,6 +116,12 @@ public:
    * \param encoder name of the libav encoder, e.g. libx264, hevc_nvenc etc
    */
   void setEncoder(const std::string & encoder_name);
+  /// Upload packed RGB and convert to NV12 on a VAAPI device when available
+  void setVaapiRgbConversion(bool enabled)
+  {
+    Lock lock(mutex_);
+    vaapiRgbConversion_ = enabled;
+  }
   /**
    * \brief adds AVOption setting to list of options to be applied before opening the encoder
    * \param key   name of AVOption to set, e.g. "preset"
@@ -411,6 +418,8 @@ private:
   // ------ libav state
   AVCodecContext * codecContext_{nullptr};
   AVBufferRef * hwDeviceContext_{nullptr};
+  bool vaapiRgbConversion_{false};
+  std::unique_ptr<VaapiRgbConverter> rgbConverter_;
   AVFrame * frame_{nullptr};
   AVFrame * hw_frame_{nullptr};
   AVPacket * packet_{nullptr};
