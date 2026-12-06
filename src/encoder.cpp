@@ -15,6 +15,8 @@
 
 #include <ffmpeg_encoder_decoder/encoder.hpp>
 
+#include "vaapi_rgb_converter.hpp"
+
 #ifdef USE_CV_BRIDGE_HPP
 #include <cv_bridge/cv_bridge.hpp>
 #else
@@ -53,14 +55,6 @@ void Encoder::setEncoder(const std::string & n)
 
 std::string Encoder::findCodec(const std::string & encoder) { return (utils::find_codec(encoder)); }
 
-static void free_frame(AVFrame ** frame)
-{
-  if (*frame) {
-    av_free(*frame);
-    *frame = nullptr;
-  }
-}
-
 void Encoder::closeCodec()
 {
   if (codecContext_) {
@@ -68,9 +62,10 @@ void Encoder::closeCodec()
     // avcodec_close(codecContext_);
     codecContext_ = nullptr;
   }
-  free_frame(&frame_);
-  free_frame(&hw_frame_);
-  free_frame(&wrapperFrame_);
+  av_frame_free(&frame_);
+  av_frame_free(&hw_frame_);
+  av_frame_free(&wrapperFrame_);
+  rgbConverter_.reset();
 
   if (packet_) {
     av_packet_free(&packet_);  // also unreferences the packet
@@ -276,6 +271,22 @@ void Encoder::doOpenCodec(int width, int height, const std::string & origEncodin
   RCLCPP_INFO_STREAM(logger_, "av_source_pixel_format: " << utils::pix(codecContext_->sw_pix_fmt));
   RCLCPP_INFO_STREAM(logger_, "encoder (hw) format:    " << utils::pix(codecContext_->pix_fmt));
 
+  if (
+    vaapiRgbConversion_ && hwDevType == AV_HWDEVICE_TYPE_VAAPI && usesHardwareFrames_ &&
+    codecContext_->sw_pix_fmt == AV_PIX_FMT_NV12 &&
+    (cvBridgeTargetFormat_ == "rgb8" || cvBridgeTargetFormat_ == "bgr8")) {
+    try {
+      auto converter = std::make_unique<VaapiRgbConverter>();
+      auto * pool = converter->initialize(hwDeviceContext_, width, height, timeBase_);
+      av_buffer_unref(&codecContext_->hw_frames_ctx);
+      codecContext_->hw_frames_ctx = pool;
+      rgbConverter_ = std::move(converter);
+      RCLCPP_INFO(logger_, "VAAPI RGB conversion: packed rgba upload -> NV12");
+    } catch (const std::runtime_error & e) {
+      RCLCPP_WARN(logger_, "Using software RGB conversion: %s", e.what());
+    }
+  }
+
   err = avcodec_open2(codecContext_, codec, NULL);
   utils::check_for_err("cannot open codec " + encoder_, err);
 
@@ -292,13 +303,11 @@ void Encoder::doOpenCodec(int width, int height, const std::string & origEncodin
   }
   frame_->width = width;
   frame_->height = height;
-  frame_->format = codecContext_->sw_pix_fmt;
-  // allocate image for frame
-  err = av_image_alloc(
-    frame_->data, frame_->linesize, width, height, static_cast<AVPixelFormat>(frame_->format), 64);
+  frame_->format = rgbConverter_ ? AV_PIX_FMT_RGBA : codecContext_->sw_pix_fmt;
+  err = av_frame_get_buffer(frame_, 64);
   utils::check_for_err("cannot alloc image", err);
 
-  if (usesHardwareFrames_) {
+  if (usesHardwareFrames_ && !rgbConverter_) {
     err = av_hwframe_get_buffer(codecContext_->hw_frames_ctx, hw_frame_, 0);
     utils::check_for_err("cannot get hw frame buffer", err);
     if (!hw_frame_->hw_frames_ctx) {
@@ -401,6 +410,14 @@ void Encoder::doEncodeImage(const cv::Mat & img, const Header & header, const rc
     wrapperFrame_->data, wrapperFrame_->linesize, &(img.data[0]),
     static_cast<AVPixelFormat>(wrapperFrame_->format), wrapperFrame_->width, wrapperFrame_->height,
     1 /* alignment, could be better*/);
+  if (rgbConverter_) {
+    wrapperFrame_->linesize[0] = static_cast<int>(img.step[0]);
+  }
+  const int writable = av_frame_make_writable(frame_);
+  if (writable < 0) {
+    RCLCPP_ERROR_STREAM(logger_, "cannot prepare writable encoder input: " << utils::err(writable));
+    return;
+  }
   sws_scale(
     swsContext_, wrapperFrame_->data, wrapperFrame_->linesize, 0,  // src
     codecContext_->height, frame_->data, frame_->linesize);        // dest
@@ -411,16 +428,24 @@ void Encoder::doEncodeImage(const cv::Mat & img, const Header & header, const rc
   }
 
   frame_->pts = pts_++;  //
-  ptsToStamp_.insert(PTSMap::value_type(frame_->pts, {header.stamp, header.frame_id}));
-
   int ret;
-  if (usesHardwareFrames_) {
+  if (rgbConverter_) {
+    try {
+      rgbConverter_->convert(frame_, hw_frame_);
+    } catch (const std::runtime_error & e) {
+      RCLCPP_ERROR(logger_, "VAAPI RGB conversion failed: %s", e.what());
+      return;
+    }
+  } else if (usesHardwareFrames_) {
     ret = av_hwframe_transfer_data(hw_frame_, frame_, 0);  // from software -> hardware frame
     utils::check_for_err("error while copying frame to hw", ret);
     hw_frame_->pts = frame_->pts;
   }
 
   ret = avcodec_send_frame(codecContext_, usesHardwareFrames_ ? hw_frame_ : frame_);
+  if (ret == 0) {
+    ptsToStamp_.insert(PTSMap::value_type(frame_->pts, {header.stamp, header.frame_id}));
+  }
   if (measurePerformance_) {
     t3 = rclcpp::Clock().now();
     tdiffSendFrame_.update((t3 - t2).seconds());

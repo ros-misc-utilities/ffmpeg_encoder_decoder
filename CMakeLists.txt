@@ -51,6 +51,8 @@ pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET
     libswscale
     libavutil)
 
+pkg_check_modules(AVFILTER REQUIRED IMPORTED_TARGET libavfilter)
+
 if(LIBAV_libavcodec_VERSION VERSION_GREATER_EQUAL 60.0.0)
   add_definitions(-DUSE_AV_FLAGS)
 endif()
@@ -62,6 +64,7 @@ endif()
 add_library(${PROJECT_NAME}
   SHARED
   src/encoder.cpp
+  src/vaapi_rgb_converter.cpp
   src/decoder.cpp
   src/utils.cpp
   src/tdiff.cpp)
@@ -72,6 +75,7 @@ target_include_directories(${PROJECT_NAME}
     $<INSTALL_INTERFACE:include>)
 
 target_link_libraries(${PROJECT_NAME}
+  PRIVATE PkgConfig::AVFILTER
   PUBLIC
     opencv_imgproc
     PkgConfig::LIBAV
